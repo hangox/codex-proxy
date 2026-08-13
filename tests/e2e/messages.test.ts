@@ -19,6 +19,7 @@ import {
   makeErrorTransportResponse,
 } from "@helpers/e2e-setup.js";
 import { buildTextStreamChunks } from "@helpers/sse.js";
+import { getConfig } from "@src/config.js";
 import { createValidJwt } from "@helpers/jwt.js";
 
 import { Hono } from "hono";
@@ -104,6 +105,15 @@ function defaultBody(overrides?: Record<string, unknown>) {
     stream: false,
     ...overrides,
   };
+}
+
+function claudeCodeCompactPrompt(): string {
+  return [
+    "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.",
+    "- Your entire response must be plain text: an <analysis> block followed by a <summary> block.",
+    "Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions.",
+    "REMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block.",
+  ].join("\n\n");
 }
 
 function parseAnthropicSSE(text: string): Array<{ event: string; data: unknown }> {
@@ -294,6 +304,177 @@ describe("E2E: POST /v1/messages", () => {
     expect(res.status).toBe(200);
     const events = parseAnthropicSSE(await res.text());
     expect(events.map((e) => e.event)).toContain("content_block_delta");
+  });
+
+  describe("Claude Code compact bridge", () => {
+    beforeEach(() => {
+      getConfig().model.claude_code_compact_bridge = false;
+    });
+
+    afterEach(() => {
+      getConfig().model.claude_code_compact_bridge = false;
+    });
+
+    it("disabled: preserves the ordinary single-call path", async () => {
+      const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+      setTransportPost(async (url, _headers, body) => {
+        calls.push({ url, body: JSON.parse(body) as Record<string, unknown> });
+        return makeTransportResponse(buildTextStreamChunks("resp_disabled", "ordinary summary"));
+      });
+
+      const res = await messagesRequest(defaultBody({
+        stream: true,
+        messages: [
+          { role: "user", content: "Original task" },
+          { role: "assistant", content: "Original answer" },
+          { role: "user", content: claudeCodeCompactPrompt() },
+        ],
+      }));
+
+      expect(res.status).toBe(200);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toContain("/codex/responses");
+      expect(calls[0].url).not.toContain("/compact");
+      expect((calls[0].body.input as unknown[])).toHaveLength(3);
+    });
+
+    it("enabled: compacts history then renders opaque output with the same signal", async () => {
+      getConfig().model.claude_code_compact_bridge = true;
+      const calls: Array<{ url: string; body: Record<string, unknown>; signal?: AbortSignal }> = [];
+      setTransportPost(async (url, _headers, body, signal) => {
+        const parsedBody = JSON.parse(body) as Record<string, unknown>;
+        calls.push({ url, body: parsedBody, signal });
+        if (url.endsWith("/codex/responses/compact")) {
+          return makeErrorTransportResponse(200, JSON.stringify({
+            output: [{ type: "compaction_summary", encrypted_content: "opaque-summary" }],
+          }));
+        }
+        return makeTransportResponse(buildTextStreamChunks("resp_render", "<summary>Rendered summary</summary>", {
+          input_tokens: 23,
+          output_tokens: 7,
+        }));
+      });
+
+      const res = await messagesRequest(defaultBody({
+        stream: true,
+        messages: [
+          { role: "user", content: "Original task" },
+          { role: "assistant", content: "Original answer" },
+          { role: "user", content: claudeCodeCompactPrompt() },
+        ],
+      }));
+
+      expect(res.status).toBe(200);
+      const events = parseAnthropicSSE(await res.text());
+      expect(events.map((event) => event.event)).toEqual([
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+      ]);
+      const delta = events.find((event) => event.event === "content_block_delta")?.data as {
+        delta: { text: string };
+      };
+      expect(delta.delta.text).toContain("Rendered summary");
+
+      expect(calls).toHaveLength(2);
+      expect(calls[0].url).toContain("/codex/responses/compact");
+      expect(calls[1].url).toContain("/codex/responses");
+      expect(calls[1].url).not.toContain("/compact");
+      expect(calls[0].signal).toBe(calls[1].signal);
+      expect(calls[0].body.input).toEqual([
+        { role: "user", content: "Original task" },
+        { role: "assistant", content: "Original answer" },
+      ]);
+      expect(calls[1].body.input).toEqual([
+        { type: "compaction_summary", encrypted_content: "opaque-summary" },
+        { role: "user", content: claudeCodeCompactPrompt() },
+      ]);
+      expect(calls[1].body.tools).toEqual([]);
+      expect(calls[1].body.tool_choice).toBe("none");
+      expect(calls[1].body.parallel_tool_calls).toBe(false);
+    });
+
+    it("enabled: compact failure safely falls back to the ordinary request", async () => {
+      getConfig().model.claude_code_compact_bridge = true;
+      const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+      setTransportPost(async (url, _headers, body) => {
+        calls.push({ url, body: JSON.parse(body) as Record<string, unknown> });
+        if (url.endsWith("/codex/responses/compact")) {
+          return makeErrorTransportResponse(400, JSON.stringify({ error: "compact rejected" }));
+        }
+        return makeTransportResponse(buildTextStreamChunks("resp_fallback", "ordinary fallback"));
+      });
+
+      const res = await messagesRequest(defaultBody({
+        stream: true,
+        messages: [
+          { role: "user", content: "Original task" },
+          { role: "assistant", content: "Original answer" },
+          { role: "user", content: claudeCodeCompactPrompt() },
+        ],
+      }));
+
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("ordinary fallback");
+      expect(calls).toHaveLength(2);
+      expect(calls[0].url).toContain("/compact");
+      expect(calls[1].url).not.toContain("/compact");
+      expect((calls[1].body.input as unknown[])).toHaveLength(3);
+    });
+
+    it("hot toggle: switches bridge behavior in the same app process", async () => {
+      const calls: string[] = [];
+      setTransportPost(async (url) => {
+        calls.push(url);
+        if (url.endsWith("/codex/responses/compact")) {
+          return makeErrorTransportResponse(200, JSON.stringify({
+            output: [{ type: "compaction_summary", encrypted_content: "opaque-hot" }],
+          }));
+        }
+        return makeTransportResponse(buildTextStreamChunks(`resp_${calls.length}`, "hot summary"));
+      });
+      const body = defaultBody({
+        stream: true,
+        messages: [
+          { role: "user", content: "Original task" },
+          { role: "assistant", content: "Original answer" },
+          { role: "user", content: claudeCodeCompactPrompt() },
+        ],
+      });
+
+      await (await messagesRequest(body)).text();
+      getConfig().model.claude_code_compact_bridge = true;
+      await (await messagesRequest(body)).text();
+      getConfig().model.claude_code_compact_bridge = false;
+      await (await messagesRequest(body)).text();
+
+      expect(calls.filter((url) => url.endsWith("/codex/responses/compact"))).toHaveLength(1);
+      expect(calls).toHaveLength(4);
+    });
+
+    it("does not bridge a near-match missing the Claude Code trailer", async () => {
+      getConfig().model.claude_code_compact_bridge = true;
+      const nearMatch = claudeCodeCompactPrompt().replace(
+        "REMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block.",
+        "Please summarize now.",
+      );
+
+      const res = await messagesRequest(defaultBody({
+        stream: true,
+        messages: [
+          { role: "user", content: "Original task" },
+          { role: "assistant", content: "Original answer" },
+          { role: "user", content: nearMatch },
+        ],
+      }));
+
+      expect(res.status).toBe(200);
+      expect(getLastTransportBody()).toContain("Please summarize now");
+      expect(getLastTransportBody()).not.toContain("compaction_summary");
+    });
   });
 
   // ── Anthropic JSON format ──────────────────────────────────────

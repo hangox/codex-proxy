@@ -24,9 +24,12 @@ import {
   handleProxyRequest,
 } from "./shared/proxy-handler.js";
 import { handleDirectRequest } from "./shared/direct-request-handler.js";
-import type { FormatAdapter } from "./shared/proxy-handler-types.js";
+import type { FormatAdapter, FormatCollectTranslatorResult } from "./shared/proxy-handler-types.js";
 import { extractAnthropicClientConversationId } from "./shared/anthropic-session-id.js";
 import type { UpstreamRouter } from "../proxy/upstream-router.js";
+import type { CodexInputItem, CodexResponsesRequest } from "../proxy/codex-types.js";
+import { withRetry } from "../utils/retry.js";
+import { buildCodexCompactRequest, executeCompact, releaseCompactLease } from "./shared/codex-compact-service.js";
 import { summarizeRequestForLog } from "../logs/request-summary.js";
 import {
   isPromptTooLongLike,
@@ -129,6 +132,151 @@ function extractMessageText(content: AnthropicMessagesRequest["messages"][number
       return "";
     })
     .join("\n");
+}
+
+const CLAUDE_CODE_COMPACT_PREAMBLE = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.";
+const CLAUDE_CODE_COMPACT_OUTPUT_RULE = "Your entire response must be plain text: an <analysis> block followed by a <summary> block.";
+const CLAUDE_CODE_COMPACT_TASK_MARKERS = [
+  "Your task is to create a detailed summary of the conversation so far",
+  "Your task is to create a detailed summary of the recent messages",
+];
+const CLAUDE_CODE_COMPACT_TRAILER = "REMINDER: Do NOT call any tools. Respond with plain text only";
+
+/** 仅匹配 Claude Code 经典 compact 的稳定、多重指纹，避免误桥接普通总结请求。 */
+export function isClaudeCodeCompactRequest(req: AnthropicMessagesRequest): boolean {
+  if (req.stream !== true || req.messages.length < 2) return false;
+  const message = req.messages.at(-1);
+  if (!message || message.role !== "user") return false;
+  const text = extractMessageText(message.content);
+  return text.startsWith(CLAUDE_CODE_COMPACT_PREAMBLE)
+    && text.includes(CLAUDE_CODE_COMPACT_OUTPUT_RULE)
+    && CLAUDE_CODE_COMPACT_TASK_MARKERS.some((marker) => text.includes(marker))
+    && text.includes(CLAUDE_CODE_COMPACT_TRAILER);
+}
+
+function formatCollectedAnthropicResponse(
+  collected: FormatCollectTranslatorResult,
+): Response {
+
+  const message = collected.response as {
+    id: string;
+    type: "message";
+    role: "assistant";
+    content: Array<Record<string, unknown>>;
+    model: string;
+    stop_reason: string | null;
+    stop_sequence: string | null;
+    usage: Record<string, unknown>;
+  };
+  let body = formatAnthropicSse("message_start", {
+    type: "message_start",
+    message: { ...message, content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } },
+  });
+  message.content.forEach((block, index) => {
+    body += formatAnthropicSse("content_block_start", {
+      type: "content_block_start",
+      index,
+      content_block: block.type === "text"
+        ? { type: "text", text: "" }
+        : block.type === "thinking"
+          ? { type: "thinking", thinking: "" }
+          : block,
+    });
+    if (block.type === "text" && typeof block.text === "string") {
+      body += formatAnthropicSse("content_block_delta", {
+        type: "content_block_delta",
+        index,
+        delta: { type: "text_delta", text: block.text },
+      });
+    } else if (block.type === "thinking" && typeof block.thinking === "string") {
+      body += formatAnthropicSse("content_block_delta", {
+        type: "content_block_delta",
+        index,
+        delta: { type: "thinking_delta", thinking: block.thinking },
+      });
+    }
+    body += formatAnthropicSse("content_block_stop", { type: "content_block_stop", index });
+  });
+  body += formatAnthropicSse("message_delta", {
+    type: "message_delta",
+    delta: { stop_reason: message.stop_reason, stop_sequence: message.stop_sequence },
+    usage: message.usage,
+  });
+  body += formatAnthropicSse("message_stop", { type: "message_stop" });
+  return new Response(body, {
+    headers: {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    },
+  });
+}
+
+async function tryClaudeCodeCompactBridge(options: {
+  c: Context;
+  req: AnthropicMessagesRequest;
+  codexRequest: CodexResponsesRequest;
+  displayModel: string;
+  fmt: FormatAdapter;
+  accountPool: AccountPool;
+  cookieJar?: CookieJar;
+  proxyPool?: ProxyPool;
+  requestId: string;
+}): Promise<Response | null> {
+  const { c, req, codexRequest, displayModel, fmt, accountPool, cookieJar, proxyPool, requestId } = options;
+  if (!getConfig().model.claude_code_compact_bridge || !isClaudeCodeCompactRequest(req)) return null;
+
+  const summaryPromptItem = codexRequest.input.at(-1);
+  if (!summaryPromptItem || !("role" in summaryPromptItem) || summaryPromptItem.role !== "user") return null;
+
+  const abortController = new AbortController();
+  c.req.raw.signal.addEventListener("abort", () => abortController.abort(), { once: true });
+  let lease: Awaited<ReturnType<typeof executeCompact>> | null = null;
+  try {
+    const compactSource: CodexResponsesRequest = {
+      ...codexRequest,
+      input: codexRequest.input.slice(0, -1),
+      useWebSocket: false,
+    };
+    lease = await executeCompact({
+      accountPool,
+      cookieJar,
+      proxyPool,
+      request: buildCodexCompactRequest(compactSource),
+      signal: abortController.signal,
+      tag: "MessagesCompactBridge",
+      requestId,
+    });
+
+    const renderRequest: CodexResponsesRequest = {
+      ...codexRequest,
+      input: [...lease.result.output, summaryPromptItem] as CodexInputItem[],
+      tools: [],
+      tool_choice: "none",
+      parallel_tool_calls: false,
+      useWebSocket: false,
+    };
+    delete renderRequest.previous_response_id;
+    console.log(`[MessagesCompactBridge] rid=${requestId.slice(0, 8)} phase=render_start entry=${lease.entryId} items=${renderRequest.input.length}`);
+    const renderResponse = await withRetry(
+      () => lease!.api.createResponse(renderRequest, abortController.signal),
+      { tag: "MessagesCompactBridgeRender" },
+    );
+    const collected = await fmt.collectTranslator({
+      api: lease.api,
+      response: renderResponse,
+      model: displayModel,
+    });
+    releaseCompactLease(accountPool, lease, collected.usage);
+    console.log(`[MessagesCompactBridge] rid=${requestId.slice(0, 8)} phase=render_end entry=${lease.entryId}`);
+    return formatCollectedAnthropicResponse(collected);
+  } catch (error) {
+    if (lease) releaseCompactLease(accountPool, lease);
+    if (abortController.signal.aborted) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[MessagesCompactBridge] rid=${requestId.slice(0, 8)} fallback=ordinary reason=${message}`);
+    return null;
+  }
 }
 
 function isAgentTeamSilentInitialization(req: AnthropicMessagesRequest): boolean {
@@ -363,6 +511,19 @@ export function createMessagesRoutes(
       };
       return handleDirectRequest({ c, upstream: routeMatch.adapter, req: directReq, fmt });
     }
+
+    const compactBridgeResponse = await tryClaudeCodeCompactBridge({
+      c,
+      req,
+      codexRequest,
+      displayModel,
+      fmt,
+      accountPool,
+      cookieJar,
+      proxyPool,
+      requestId,
+    });
+    if (compactBridgeResponse) return compactBridgeResponse;
 
     return handleProxyRequest({ c, accountPool, cookieJar, req: proxyReq, fmt, proxyPool });
   });

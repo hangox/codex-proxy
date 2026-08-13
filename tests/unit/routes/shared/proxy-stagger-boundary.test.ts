@@ -8,6 +8,7 @@ const ROOT = process.cwd();
 const STAGGER_MODULE = "src/routes/shared/proxy-stagger.ts";
 const PROXY_HANDLER_MODULE = "src/routes/shared/proxy-handler.ts";
 const RESPONSES_MODULE = "src/routes/responses.ts";
+const COMPACT_SERVICE_MODULE = "src/routes/shared/codex-compact-service.ts";
 
 function source(path: string): string {
   return readFileSync(resolve(ROOT, path), "utf-8");
@@ -63,10 +64,13 @@ describe("proxy stagger helper boundary", () => {
     expect(importsNamedBinding(proxyHandler, "jitter.js", "jitterInt", PROXY_HANDLER_MODULE)).toBe(false);
   });
 
-  it("keeps compact responses from importing utility functions from the runtime handler", () => {
+  it("keeps compact request staggering in the reusable compact service", () => {
     const responses = source(RESPONSES_MODULE);
+    const compactService = source(COMPACT_SERVICE_MODULE);
 
-    expect(importsNamedBinding(responses, "shared/proxy-stagger.js", "staggerIfNeeded", RESPONSES_MODULE)).toBe(true);
+    expect(importsNamedBinding(compactService, "proxy-stagger.js", "staggerIfNeeded", COMPACT_SERVICE_MODULE)).toBe(true);
+    expect(importsNamedBinding(responses, "shared/codex-compact-service.js", "executeCompact", RESPONSES_MODULE)).toBe(true);
+    expect(importsNamedBinding(responses, "shared/proxy-stagger.js", "staggerIfNeeded", RESPONSES_MODULE)).toBe(false);
     expect(importsNamedBinding(responses, "shared/proxy-handler.js", "handleProxyRequest", RESPONSES_MODULE)).toBe(true);
     expect(importsNamedBinding(responses, "shared/proxy-handler.js", "staggerIfNeeded", RESPONSES_MODULE)).toBe(false);
   });

@@ -11,8 +11,7 @@ import type { StatusCode } from "hono/utils/http-status";
 import type { AccountPool } from "../auth/account-pool.js";
 import type { CookieJar } from "../proxy/cookie-jar.js";
 import type { ProxyPool } from "../proxy/proxy-pool.js";
-import { CodexApi, CodexApiError } from "../proxy/codex-api.js";
-import type { CodexResponsesRequest, CodexCompactRequest, CodexInputItem, CodexSSEEvent } from "../proxy/codex-api.js";
+import type { CodexResponsesRequest, CodexInputItem, CodexSSEEvent } from "../proxy/codex-api.js";
 import { enqueueLogEntry } from "../logs/entry.js";
 import { recordStreamCloseEvent } from "../logs/stream-close-event.js";
 import { summarizeRequestForLog } from "../logs/request-summary.js";
@@ -25,7 +24,6 @@ import { reconvertTupleValues } from "../translation/tuple-schema.js";
 import { parseModelName, resolveModelId, getModelInfo, buildDisplayModelName } from "../models/model-store.js";
 import { EmptyResponseError, type UsageInfo, type ExtractedEvent } from "../translation/codex-event-extractor.js";
 import { handleProxyRequest } from "./shared/proxy-handler.js";
-import { staggerIfNeeded } from "./shared/proxy-stagger.js";
 import { handleDirectRequest } from "./shared/direct-request-handler.js";
 import type {
   FormatAdapter,
@@ -33,13 +31,10 @@ import type {
   StreamTranslatorContext,
 } from "./shared/proxy-handler-types.js";
 import type { UpstreamRouter } from "../proxy/upstream-router.js";
-import { acquireAccount, releaseAccount } from "./shared/account-acquisition.js";
-import { handleCodexApiError } from "./shared/proxy-error-handler.js";
 import {
   isPromptTooLongLike,
   normalizePromptTooLongMessage,
 } from "../proxy/prompt-too-long-error.js";
-import { withRetry } from "../utils/retry.js";
 import { extractCodexError } from "../types/codex-events.js";
 import {
   extractOpenAISubagentFromMetadata,
@@ -47,6 +42,12 @@ import {
   OPENAI_SUBAGENT_HEADER,
   sanitizeClientMetadata,
 } from "../proxy/openai-subagent.js";
+import {
+  buildCodexCompactRequestFromBody,
+  CompactServiceError,
+  executeCompact,
+  releaseCompactLease,
+} from "./shared/codex-compact-service.js";
 
 const X_CODEX_TURN_STATE_HEADER = "x-codex-turn-state";
 const X_CODEX_TURN_METADATA_HEADER = "x-codex-turn-metadata";
@@ -650,19 +651,6 @@ function formatResponsesError(status: number, msg: string): unknown {
   };
 }
 
-// ── Build CodexApi helper ─────────────────────────────────────────
-
-function buildCodexApi(
-  token: string,
-  accountId: string | null,
-  cookieJar: CookieJar | undefined,
-  entryId: string,
-  proxyPool?: ProxyPool,
-): CodexApi {
-  const proxyUrl = proxyPool?.resolveProxyUrl(entryId);
-  return new CodexApi(token, accountId, cookieJar, entryId, proxyUrl);
-}
-
 // ── Compact handler (non-streaming JSON proxy) ────────────────────
 
 async function handleCompact(
@@ -676,47 +664,13 @@ async function handleCompact(
   const rawModel = typeof body.model === "string" ? body.model : "codex";
   const parsed = parseModelName(rawModel);
   const modelId = resolveModelId(parsed.modelId);
+  const compactRequest = buildCodexCompactRequestFromBody(body, modelId);
 
-  // Build CodexCompactRequest — matches codex-rs CompactionInput
-  const compactRequest: CodexCompactRequest = {
-    model: modelId,
-    input: Array.isArray(body.input) ? (body.input as CodexInputItem[]) : [],
-    instructions: typeof body.instructions === "string" ? body.instructions : "",
-  };
-  if (Array.isArray(body.tools) && body.tools.length > 0) {
-    compactRequest.tools = body.tools;
-  }
-  // Compact responses don't surface tool_usage.image_gen, so any image_generation
-  // tool sent here can only be classified as failed regardless of upstream outcome.
-  // Counting it still catches accidental misuse on the dashboard.
   const compactExpectsImageGen = Array.isArray(body.tools)
-    && body.tools.some((t): t is Record<string, unknown> => isRecord(t) && t.type === "image_generation");
+    && body.tools.some((tool): tool is Record<string, unknown> => isRecord(tool) && tool.type === "image_generation");
   const compactImageFailedUsage: UsageInfo | undefined = compactExpectsImageGen
     ? { input_tokens: 0, output_tokens: 0, image_request_attempted: true, image_request_succeeded: false }
     : undefined;
-  if (typeof body.parallel_tool_calls === "boolean") {
-    compactRequest.parallel_tool_calls = body.parallel_tool_calls;
-  }
-  if (isRecord(body.reasoning)) {
-    const r: Record<string, string> = {};
-    if (typeof body.reasoning.effort === "string") r.effort = body.reasoning.effort;
-    if (typeof body.reasoning.summary === "string") r.summary = body.reasoning.summary;
-    if (Object.keys(r).length > 0) compactRequest.reasoning = r;
-  }
-  if (
-    isRecord(body.text) &&
-    isRecord(body.text.format) &&
-    typeof body.text.format.type === "string"
-  ) {
-    compactRequest.text = {
-      format: {
-        type: body.text.format.type as "text" | "json_object" | "json_schema",
-        ...(typeof body.text.format.name === "string" ? { name: body.text.format.name } : {}),
-        ...(isRecord(body.text.format.schema) ? { schema: body.text.format.schema as Record<string, unknown> } : {}),
-        ...(typeof body.text.format.strict === "boolean" ? { strict: body.text.format.strict } : {}),
-      },
-    };
-  }
 
   const compactRouteMatch = upstreamRouter?.resolveMatch(rawModel);
   if (compactRouteMatch?.kind === "api-key" || compactRouteMatch?.kind === "adapter") {
@@ -741,80 +695,33 @@ async function handleCompact(
     return handleDirectRequest({ c, upstream: compactRouteMatch.adapter, req: directReq, fmt: PASSTHROUGH_FORMAT });
   }
 
-  // Acquire account
-  const TAG = "Compact";
-  const triedEntryIds: string[] = [];
-  const released = new Set<string>();
-
-  const acquired = acquireAccount(accountPool, modelId, undefined, TAG);
-  if (!acquired) {
-    c.status(503);
-    return c.json(formatResponsesError(503, "No available accounts. All accounts are expired or rate-limited."));
-  }
-
-  let entryId = acquired.entryId;
-  triedEntryIds.push(entryId);
-  let codexApi = buildCodexApi(acquired.token, acquired.accountId, cookieJar, entryId, proxyPool);
-
-  console.log(
-    `[${TAG}] Account ${entryId} | model=${modelId} | input_items=${compactRequest.input.length}`,
-  );
-
-  await staggerIfNeeded(acquired.prevSlotMs);
-
-  for (;;) {
-    try {
-      const result = await withRetry(
-        () => codexApi.createCompactResponse(compactRequest, c.req.raw.signal),
-        { tag: TAG },
-      );
-
-      releaseAccount(accountPool, entryId, compactImageFailedUsage, released);
-      return c.json(result);
-    } catch (err) {
-      if (!(err instanceof CodexApiError)) {
-        releaseAccount(accountPool, entryId, compactImageFailedUsage, released);
-        throw err;
-      }
-
-      const decision = handleCodexApiError(
-        err, accountPool, entryId, modelId, TAG, false,
-      );
-
-      if (decision.action === "respond") {
-        releaseAccount(accountPool, entryId, compactImageFailedUsage, released);
-        c.status(decision.status as StatusCode);
-        return c.json(formatResponsesError(decision.status, decision.message));
-      }
-
-      if (decision.releaseBeforeRetry) {
-        releaseAccount(accountPool, entryId, compactImageFailedUsage, released);
-      }
-
-      const retry = acquireAccount(accountPool, modelId, triedEntryIds, TAG);
-      if (!retry) {
-        const status = decision.status as StatusCode;
-        c.status(status);
-        if (decision.useFormat429) {
-          return c.json({
-            type: "error",
-            error: {
-              type: "rate_limit_error",
-              code: "rate_limit_exceeded",
-              message: decision.message,
-            },
-          });
-        }
-        return c.json(formatResponsesError(status, decision.message));
-      }
-
-      entryId = retry.entryId;
-      triedEntryIds.push(entryId);
-      codexApi = buildCodexApi(retry.token, retry.accountId, cookieJar, entryId, proxyPool);
-      console.log(`[${TAG}] Fallback → account ${retry.entryId}`);
-      await staggerIfNeeded(retry.prevSlotMs);
-      continue;
+  try {
+    const lease = await executeCompact({
+      accountPool,
+      cookieJar,
+      proxyPool,
+      request: compactRequest,
+      signal: c.req.raw.signal,
+      tag: "Compact",
+      requestId: c.get("requestId"),
+      usageOnRelease: compactImageFailedUsage,
+    });
+    releaseCompactLease(accountPool, lease, compactImageFailedUsage);
+    return c.json(lease.result);
+  } catch (error) {
+    if (!(error instanceof CompactServiceError)) throw error;
+    c.status(error.status as StatusCode);
+    if (error.useFormat429) {
+      return c.json({
+        type: "error",
+        error: {
+          type: "rate_limit_error",
+          code: "rate_limit_exceeded",
+          message: error.message,
+        },
+      });
     }
+    return c.json(formatResponsesError(error.status, error.message));
   }
 }
 

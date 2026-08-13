@@ -29,6 +29,7 @@ function makeGeneralSettingsData(overrides: Record<string, unknown> = {}) {
     force_http11: false,
     inject_desktop_context: false,
     suppress_desktop_directives: true,
+    claude_code_compact_bridge: false,
     allow_client_system_prompt_strategy: false,
     system_prompt_strategy: "instructions",
     default_model: "gpt-5.4",
@@ -58,6 +59,31 @@ afterEach(() => {
 });
 
 describe("GeneralSettings", () => {
+  it("saves the Claude Code compact bridge switch", () => {
+    mockGeneralSettings.useGeneralSettings.mockReturnValue({
+      data: makeGeneralSettingsData(),
+      saving: false,
+      saved: false,
+      error: null,
+      restartRequired: false,
+      save: mockGeneralSettings.save,
+    });
+
+    render(
+      <I18nProvider>
+        <GeneralSettings />
+      </I18nProvider>,
+    );
+
+    fireEvent.click(screen.getByText("General Settings"));
+    fireEvent.click(screen.getByLabelText("Claude Code Compact Bridge"));
+    fireEvent.click(screen.getByText("Submit"));
+
+    expect(mockGeneralSettings.save).toHaveBeenCalledWith({
+      claude_code_compact_bridge: true,
+    });
+  });
+
   it("disables system prompt strategy selector when the client switch is off", () => {
     mockGeneralSettings.useGeneralSettings.mockReturnValue({
       data: makeGeneralSettingsData(),
